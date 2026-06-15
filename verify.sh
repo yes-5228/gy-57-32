@@ -45,6 +45,89 @@ find_command() {
     return 1
 }
 
+check_port_available() {
+    local port="$1"
+    local check_cmd
+
+    if command -v lsof &> /dev/null; then
+        check_cmd="lsof -iTCP:${port} -sTCP:LISTEN -t 2>/dev/null"
+    elif command -v ss &> /dev/null; then
+        check_cmd="ss -ltnH 'sport = :${port}' 2>/dev/null | awk '{print \$4}'"
+    elif command -v netstat &> /dev/null; then
+        check_cmd="netstat -ltn 2>/dev/null | awk '\$4 ~ /:${port}\$/ {print \$4}'"
+    else
+        log_warn "未找到 lsof/ss/netstat，跳过端口占用检测"
+        return 0
+    fi
+
+    local result
+    result=$(eval "$check_cmd" 2>/dev/null || true)
+
+    if [ -n "$result" ]; then
+        log_error "端口 ${port} 已被占用，无法启动后端服务"
+        echo ""
+        echo "  占用详情："
+        if command -v lsof &> /dev/null; then
+            lsof -iTCP:"${port}" -sTCP:LISTEN 2>/dev/null | sed 's/^/    /' || true
+        else
+            echo "    ${result}" | sed 's/^/    /'
+        fi
+        echo ""
+        echo "  解决方法："
+        echo "    1. 关闭占用端口的程序后重试"
+        echo "    2. 或修改脚本中的 BACKEND_PORT 使用其他端口"
+        return 1
+    fi
+
+    log_info "端口 ${port} 可用"
+    return 0
+}
+
+get_children_pids() {
+    local parent_pid="$1"
+    if command -v pgrep &> /dev/null; then
+        pgrep -P "$parent_pid" 2>/dev/null || true
+    elif command -v ps &> /dev/null; then
+        ps -o pid= --ppid "$parent_pid" 2>/dev/null | tr -d ' ' || true
+    fi
+}
+
+kill_process_tree() {
+    local root_pid="$1"
+    local signal="${2:-TERM}"
+
+    if [ -z "$root_pid" ] || ! kill -0 "$root_pid" 2>/dev/null; then
+        return 0
+    fi
+
+    local children
+    children=$(get_children_pids "$root_pid")
+
+    local child
+    for child in $children; do
+        if [ -n "$child" ]; then
+            kill_process_tree "$child" "$signal"
+        fi
+    done
+
+    kill -"$signal" "$root_pid" 2>/dev/null || true
+    wait "$root_pid" 2>/dev/null || true
+}
+
+force_kill_process_tree() {
+    local root_pid="$1"
+
+    log_info "  发送 TERM 信号到进程树 PID: $root_pid"
+    kill_process_tree "$root_pid" TERM
+
+    sleep 1
+
+    if kill -0 "$root_pid" 2>/dev/null; then
+        log_warn "  进程未响应 TERM，升级到 KILL 信号"
+        kill_process_tree "$root_pid" KILL
+    fi
+}
+
 detect_commands() {
     log_info "检测可用命令..."
 
@@ -135,16 +218,13 @@ cleanup() {
 
     for pid in "${RUNNING_PIDS[@]}"; do
         if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-            log_info "  停止进程 PID: $pid"
-            kill "$pid" 2>/dev/null || true
-            wait "$pid" 2>/dev/null || true
+            force_kill_process_tree "$pid"
         fi
     done
 
     if [ -n "$BACKEND_PID" ] && kill -0 "$BACKEND_PID" 2>/dev/null; then
-        log_info "  停止后端服务 PID: $BACKEND_PID"
-        kill "$BACKEND_PID" 2>/dev/null || true
-        wait "$BACKEND_PID" 2>/dev/null || true
+        log_info "  停止后端服务进程树"
+        force_kill_process_tree "$BACKEND_PID"
     fi
 
     if [ -n "$BACKEND_LOG" ] && [ -f "$BACKEND_LOG" ]; then
@@ -215,11 +295,12 @@ check_backend_deps() {
 check_backend_health() {
     log_info "启动后端服务并进行健康检查..."
 
+    check_port_available "${BACKEND_PORT}" || return 1
     check_backend_deps || return 1
 
     BACKEND_LOG=$(mktemp /tmp/backend.XXXXXX.log)
 
-    (cd "${BACKEND_DIR}" && $PYTHON_CMD -m uvicorn app.main:app --host 127.0.0.1 --port "${BACKEND_PORT}" > "$BACKEND_LOG" 2>&1) &
+    (cd "${BACKEND_DIR}" && $PYTHON_CMD -m uvicorn app.main:app --host 127.0.0.1 --port "${BACKEND_PORT}" --workers 1 > "$BACKEND_LOG" 2>&1) &
     BACKEND_PID=$!
     RUNNING_PIDS+=("$BACKEND_PID")
     log_info "后端服务 PID: ${BACKEND_PID}"
@@ -232,8 +313,7 @@ check_backend_health() {
     while [ ${RETRY} -lt ${MAX_RETRIES} ]; do
         if curl -s "${BACKEND_HEALTH_URL}" | grep -q "ok"; then
             log_success "后端健康检查通过"
-            kill "$BACKEND_PID" 2>/dev/null || true
-            wait "$BACKEND_PID" 2>/dev/null || true
+            force_kill_process_tree "$BACKEND_PID"
             RUNNING_PIDS=("${RUNNING_PIDS[@]/$BACKEND_PID}")
             BACKEND_PID=""
             rm -f "$BACKEND_LOG"
@@ -248,8 +328,7 @@ check_backend_health() {
     log_error "后端健康检查失败"
     log_info "后端日志输出："
     sed 's/^/    /' "$BACKEND_LOG" 2>/dev/null || true
-    kill "$BACKEND_PID" 2>/dev/null || true
-    wait "$BACKEND_PID" 2>/dev/null || true
+    force_kill_process_tree "$BACKEND_PID"
     RUNNING_PIDS=("${RUNNING_PIDS[@]/$BACKEND_PID}")
     BACKEND_PID=""
     return 1

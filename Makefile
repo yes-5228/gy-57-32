@@ -20,14 +20,17 @@ install-deps:
 	@echo "=== 检测可用命令 ==="
 	@if [ -z "$(PYTHON_CMD)" ]; then \
 		echo "❌ 未找到 python3 或 python，请先安装 Python"; \
+		echo "   macOS: brew install python3"; \
 		exit 1; \
 	fi
 	@if [ -z "$(PIP_CMD)" ]; then \
 		echo "❌ 未找到 pip3 或 pip，请先安装 pip"; \
+		echo "   macOS: python3 -m ensurepip --upgrade"; \
 		exit 1; \
 	fi
 	@if ! command -v npm > /dev/null 2>&1; then \
 		echo "❌ 未找到 npm，请先安装 Node.js"; \
+		echo "   macOS: brew install node"; \
 		exit 1; \
 	fi
 	@echo "  Python: $(PYTHON_CMD)"
@@ -43,88 +46,21 @@ install-deps:
 	@echo ""
 	@echo "✅ 所有依赖安装完成"
 
-frontend-build:
-	@if ! command -v npm > /dev/null 2>&1; then \
-		echo "❌ 未找到 npm，请先安装 Node.js"; \
-		echo "   macOS: brew install node"; \
-		exit 1; \
-	fi
-	@echo "=== 开始前端构建 ==="
-	@cd $(FRONTEND_DIR) && npm run build
-	@if [ -d "$(FRONTEND_DIR)/dist" ]; then \
-		echo "✅ 前端构建成功，产物位于 $(FRONTEND_DIR)/dist"; \
-	else \
-		echo "❌ 前端构建失败，未找到 dist 目录"; \
-		exit 1; \
-	fi
-
-backend-check:
-	@if [ -z "$(PYTHON_CMD)" ]; then \
-		echo "❌ 未找到 python3 或 python，请先安装 Python"; \
-		echo "   macOS: brew install python3"; \
-		exit 1; \
-	fi
-	@if ! command -v curl > /dev/null 2>&1; then \
-		echo "❌ 未找到 curl，请先安装 curl"; \
-		exit 1; \
-	fi
-	@echo "=== 检测后端依赖 ==="
-	@if ! $(PYTHON_CMD) -c "import fastapi, uvicorn" 2>/dev/null; then \
-		if [ -z "$(PIP_CMD)" ]; then \
-			echo "❌ 未找到 pip，无法安装依赖"; \
-			exit 1; \
-		fi; \
-		echo "后端依赖未安装，正在安装..."; \
-		cd $(BACKEND_DIR) && $(PIP_CMD) install -r requirements.txt; \
-	fi
-	@echo "=== 启动后端服务并进行健康检查 ==="
-	@BACKEND_LOG=$$(mktemp /tmp/backend.XXXXXX.log); \
-	cd $(BACKEND_DIR) && $(PYTHON_CMD) -m uvicorn app.main:app --host 127.0.0.1 --port 8000 > $$BACKEND_LOG 2>&1 & \
-	BACKEND_PID=$$!; \
-	echo "后端服务 PID: $$BACKEND_PID"; \
-	echo "等待服务启动..."; \
-	sleep 3; \
-	RETRY=0; \
-	MAX_RETRIES=5; \
-	while [ $$RETRY -lt $$MAX_RETRIES ]; do \
-		if curl -s http://127.0.0.1:8000/api/health | grep -q "ok"; then \
-			echo "✅ 后端健康检查通过"; \
-			kill $$BACKEND_PID 2>/dev/null || true; \
-			wait $$BACKEND_PID 2>/dev/null || true; \
-			rm -f $$BACKEND_LOG; \
-			exit 0; \
-		fi; \
-		RETRY=$$((RETRY + 1)); \
-		echo "重试 $$RETRY/$$MAX_RETRIES..."; \
-		sleep 2; \
-	done; \
-	echo "❌ 后端健康检查失败"; \
-	echo "后端日志输出："; \
-	sed 's/^/    /' $$BACKEND_LOG 2>/dev/null || true; \
-	kill $$BACKEND_PID 2>/dev/null || true; \
-	wait $$BACKEND_PID 2>/dev/null || true; \
-	rm -f $$BACKEND_LOG; \
-	exit 1
-
-docker-validate:
-	@echo "=== 验证 docker-compose 配置 ==="
-	@if ! command -v docker > /dev/null 2>&1; then \
-		echo "⚠️  未检测到 docker 命令，跳过容器配置验证"; \
-		exit 0; \
-	fi; \
-	if docker compose config > /dev/null 2>&1; then \
-		echo "✅ docker-compose 配置验证通过"; \
-		docker compose config; \
-	else \
-		echo "❌ docker-compose 配置验证失败"; \
-		docker compose config 2>&1 || true; \
-		exit 1; \
-	fi
-
-verify-all:
+ensure-script:
 	@if [ ! -x $(VERIFY_SCRIPT) ]; then \
 		chmod +x $(VERIFY_SCRIPT); \
 	fi
+
+frontend-build: ensure-script
+	@$(VERIFY_SCRIPT) --frontend
+
+backend-check: ensure-script
+	@$(VERIFY_SCRIPT) --backend
+
+docker-validate: ensure-script
+	@$(VERIFY_SCRIPT) --docker
+
+verify-all: ensure-script
 	@$(VERIFY_SCRIPT) --all
 
 clean:
