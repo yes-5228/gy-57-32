@@ -9,7 +9,14 @@ BACKEND_HEALTH_URL="http://127.0.0.1:${BACKEND_PORT}/api/health"
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
+CYAN='\033[0;36m'
 NC='\033[0m'
+
+PYTHON_CMD=""
+PIP_CMD=""
+BACKEND_PID=""
+BACKEND_LOG=""
+declare -a RUNNING_PIDS=()
 
 log_info() {
     echo -e "${YELLOW}[INFO]${NC} $1"
@@ -23,11 +30,139 @@ log_error() {
     echo -e "${RED}[FAIL]${NC} $1"
 }
 
+log_warn() {
+    echo -e "${CYAN}[WARN]${NC} $1"
+}
+
+find_command() {
+    local candidates=("$@")
+    for cmd in "${candidates[@]}"; do
+        if command -v "$cmd" &> /dev/null; then
+            echo "$cmd"
+            return 0
+        fi
+    done
+    return 1
+}
+
+detect_commands() {
+    log_info "检测可用命令..."
+
+    PYTHON_CMD=$(find_command python3 python) || true
+    PIP_CMD=$(find_command pip3 pip) || true
+
+    if [ -n "$PYTHON_CMD" ]; then
+        log_info "  Python: $PYTHON_CMD ($($PYTHON_CMD --version 2>&1))"
+    fi
+    if [ -n "$PIP_CMD" ]; then
+        log_info "  Pip:    $PIP_CMD"
+    fi
+    if command -v node &> /dev/null; then
+        log_info "  Node:   node ($(node --version 2>&1))"
+    fi
+    if command -v npm &> /dev/null; then
+        log_info "  Npm:    npm ($(npm --version 2>&1))"
+    fi
+    if command -v curl &> /dev/null; then
+        log_info "  Curl:   curl"
+    fi
+    if command -v docker &> /dev/null; then
+        log_info "  Docker: docker ($(docker --version 2>&1))"
+    fi
+}
+
+preflight_check() {
+    local mode="$1"
+    echo "========================================"
+    echo "  运行前依赖检查"
+    echo "========================================"
+
+    local missing=()
+
+    if [ "$mode" = "frontend" ] || [ "$mode" = "all" ]; then
+        if ! command -v node &> /dev/null; then
+            missing+=("node (Node.js)")
+        fi
+        if ! command -v npm &> /dev/null; then
+            missing+=("npm")
+        fi
+    fi
+
+    if [ "$mode" = "backend" ] || [ "$mode" = "all" ]; then
+        if [ -z "$PYTHON_CMD" ]; then
+            missing+=("python3 或 python")
+        fi
+        if [ -z "$PIP_CMD" ]; then
+            missing+=("pip3 或 pip")
+        fi
+        if ! command -v curl &> /dev/null; then
+            missing+=("curl")
+        fi
+    fi
+
+    if [ ${#missing[@]} -gt 0 ]; then
+        log_error "缺少以下必需工具，请先安装后再运行验收："
+        for tool in "${missing[@]}"; do
+            echo "    - $tool"
+        done
+        echo ""
+        echo "安装参考："
+        for tool in "${missing[@]}"; do
+            case "$tool" in
+                *python*)   echo "    macOS:   brew install python3" ;;
+                *pip*)      echo "    macOS:   python3 -m ensurepip --upgrade" ;;
+                *node*|*npm*) echo "    macOS:   brew install node" ;;
+                *curl*)     echo "    macOS:   brew install curl" ;;
+                *)          echo "    $tool: 请参考官方文档安装" ;;
+            esac
+        done
+        exit 1
+    fi
+
+    if [ "$mode" = "docker" ] || [ "$mode" = "all" ]; then
+        if ! command -v docker &> /dev/null; then
+            log_warn "未检测到 docker，将跳过容器配置验证"
+        fi
+    fi
+
+    log_success "依赖检查通过"
+    echo ""
+}
+
+cleanup() {
+    echo ""
+    log_info "正在清理后台服务..."
+
+    for pid in "${RUNNING_PIDS[@]}"; do
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+            log_info "  停止进程 PID: $pid"
+            kill "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+        fi
+    done
+
+    if [ -n "$BACKEND_PID" ] && kill -0 "$BACKEND_PID" 2>/dev/null; then
+        log_info "  停止后端服务 PID: $BACKEND_PID"
+        kill "$BACKEND_PID" 2>/dev/null || true
+        wait "$BACKEND_PID" 2>/dev/null || true
+    fi
+
+    if [ -n "$BACKEND_LOG" ] && [ -f "$BACKEND_LOG" ]; then
+        rm -f "$BACKEND_LOG"
+    fi
+
+    RUNNING_PIDS=()
+    BACKEND_PID=""
+    BACKEND_LOG=""
+}
+
+trap cleanup EXIT INT TERM
+
 check_docker_compose() {
     log_info "验证 docker-compose 配置..."
 
     if ! command -v docker &> /dev/null; then
-        log_info "未检测到 docker 命令，跳过容器配置验证"
+        log_warn "未检测到 docker 命令，跳过容器配置验证"
         return 0
     fi
 
@@ -60,16 +195,33 @@ check_frontend_build() {
     fi
 }
 
+check_backend_deps() {
+    log_info "检查后端 Python 依赖..."
+
+    if ! $PYTHON_CMD -c "import fastapi, uvicorn" 2>/dev/null; then
+        log_info "后端依赖未安装，正在安装..."
+        (cd "${BACKEND_DIR}" && $PIP_CMD install -r requirements.txt)
+    fi
+
+    if $PYTHON_CMD -c "import fastapi, uvicorn" 2>/dev/null; then
+        log_success "后端依赖检查通过"
+        return 0
+    else
+        log_error "后端依赖安装失败"
+        return 1
+    fi
+}
+
 check_backend_health() {
     log_info "启动后端服务并进行健康检查..."
 
-    if ! python -c "import fastapi, uvicorn" 2>/dev/null; then
-        log_info "后端依赖未安装，正在安装..."
-        (cd "${BACKEND_DIR}" && pip install -r requirements.txt)
-    fi
+    check_backend_deps || return 1
 
-    (cd "${BACKEND_DIR}" && python -m uvicorn app.main:app --host 127.0.0.1 --port "${BACKEND_PORT}" > /tmp/backend.log 2>&1) &
+    BACKEND_LOG=$(mktemp /tmp/backend.XXXXXX.log)
+
+    (cd "${BACKEND_DIR}" && $PYTHON_CMD -m uvicorn app.main:app --host 127.0.0.1 --port "${BACKEND_PORT}" > "$BACKEND_LOG" 2>&1) &
     BACKEND_PID=$!
+    RUNNING_PIDS+=("$BACKEND_PID")
     log_info "后端服务 PID: ${BACKEND_PID}"
 
     log_info "等待服务启动..."
@@ -80,8 +232,12 @@ check_backend_health() {
     while [ ${RETRY} -lt ${MAX_RETRIES} ]; do
         if curl -s "${BACKEND_HEALTH_URL}" | grep -q "ok"; then
             log_success "后端健康检查通过"
-            kill ${BACKEND_PID} 2>/dev/null || true
-            wait ${BACKEND_PID} 2>/dev/null || true
+            kill "$BACKEND_PID" 2>/dev/null || true
+            wait "$BACKEND_PID" 2>/dev/null || true
+            RUNNING_PIDS=("${RUNNING_PIDS[@]/$BACKEND_PID}")
+            BACKEND_PID=""
+            rm -f "$BACKEND_LOG"
+            BACKEND_LOG=""
             return 0
         fi
         RETRY=$((RETRY + 1))
@@ -90,10 +246,12 @@ check_backend_health() {
     done
 
     log_error "后端健康检查失败"
-    log_info "后端日志："
-    cat /tmp/backend.log 2>/dev/null || true
-    kill ${BACKEND_PID} 2>/dev/null || true
-    wait ${BACKEND_PID} 2>/dev/null || true
+    log_info "后端日志输出："
+    sed 's/^/    /' "$BACKEND_LOG" 2>/dev/null || true
+    kill "$BACKEND_PID" 2>/dev/null || true
+    wait "$BACKEND_PID" 2>/dev/null || true
+    RUNNING_PIDS=("${RUNNING_PIDS[@]/$BACKEND_PID}")
+    BACKEND_PID=""
     return 1
 }
 
@@ -143,15 +301,23 @@ run_all_checks() {
 
 case "${1:-all}" in
     --docker)
+        detect_commands
+        preflight_check "docker"
         check_docker_compose
         ;;
     --frontend)
+        detect_commands
+        preflight_check "frontend"
         check_frontend_build
         ;;
     --backend)
+        detect_commands
+        preflight_check "backend"
         check_backend_health
         ;;
     --all|-a)
+        detect_commands
+        preflight_check "all"
         run_all_checks
         ;;
     -h|--help)
